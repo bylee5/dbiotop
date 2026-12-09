@@ -4,6 +4,7 @@
 package sampler
 
 import (
+	"os"
 	"os/user"
 	"strconv"
 	"sync"
@@ -135,8 +136,17 @@ func (c *Collector) readStatic(s *Snapshot) *Static {
 	if st.BlockDevs, err = c.FS.ReadBlockDevs(); err != nil {
 		s.Errors = append(s.Errors, "sys/block: "+err.Error())
 	}
-	if st.Mounts, err = c.FS.ReadMounts(); err != nil {
+	mounts, err := c.FS.ReadMounts()
+	if err != nil {
 		s.Errors = append(s.Errors, "mountinfo: "+err.Error())
+	}
+	// Containers bind-mount single files (/etc/hostname, /etc/resolv.conf);
+	// they say nothing about where data lives, so keep directory mounts only.
+	for _, m := range mounts {
+		if fi, err := os.Stat(m.MountPoint); err == nil && !fi.IsDir() {
+			continue
+		}
+		st.Mounts = append(st.Mounts, m)
 	}
 	return st
 }

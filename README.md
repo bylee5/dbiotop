@@ -12,6 +12,86 @@ MySQL 서버에서 데이터 복구(또는 대량 적재) 중 I/O 병목을 찾�
 
 Amazon Linux 2023 (x86_64)용 정적 바이너리이며, 실행 환경에 별도 패키지가 필요 없습니다.
 
+## 데모
+
+아래는 `--snapshot`으로 찍은 실제 출력입니다. TUI에서는 경고가 노란색, 위험이 빨간색으로 강조됩니다.
+
+캡처 환경은 다음과 같습니다.
+- MySQL 8.4 컨테이너에 연결 4개가 `INSERT ... SELECT`를 반복하는 상황 (buffer pool 128MB, redo 100MB)
+- AL2023 컨테이너에서 dbiotop 실행
+- 장치(`sdc`)는 Docker VM의 디스크입니다. `--limit sdc=iops:3000,mbps:125`는 gp3 기본값을 흉내 내려고 지정한 값입니다.
+
+**개요 (`O`)**: 장치와 한도 대비 사용률, I/O 상위 프로세스, 진단 문구
+
+```
+dbiotop  db01  02:20:28  Δ1.0s  [O] overview   ?:help q:quit
+CPU usr   0.0  sys   0.3  iowait  11.8  steal  0.0  idle  87.9  (16 cpu)  run 1 blocked 1
+MEM total 5.8G  avail 3.8G  cached 536.0M  dirty 14.6M  writeback 0   INSTANCE 539 IOPS 17.5MB/s IOPS 3% MB/s 3%
+SQL 8.4.13  redo 3.0M/s  data W 4.5M/s R 16.5M/s  dirty 7%  ckpt 18%  ins 9574/s  thr 3/2
+ ! sdc 쓰기 지연 122.3ms, 큐 35.8 — 장치가 요청을 못 따라가는 중
+ ! sdc 읽기 지연 30.0ms, 큐 35.8
+ ! innodb_io_capacity_max(20000)가 data 볼륨 IOPS 한도(3000)보다 큼 — flush가 장치 한도에 부딪힘
+
+DEVICE         MOUNT            ROLE            r/s     w/s   rMB/s   wMB/s r_await w_await    aqu %util IOPS% MB/s%
+sdc            /var/lib/mysql   data,redo,~     348     191     5.4    12.1   30.00  122.32   35.8    99   18%   14%
+[instance]                                      348     191     5.4    12.1    0.00    0.00    0.0     0    3%    3%
+
+    PID USER     S   CPU% IODLY%  READ/s WRITE/s COMMAND
+      1 mysql    S    7.0      -    5.1M   13.4M mysqld --innodb-redo-log-capacity=104857600
+```
+
+**MySQL (`M`)**: InnoDB 지표, 설정, 경로→장치, 진단, 활성 연결별 I/O.
+buffer pool이 dirty 페이지로 가득 차서(94.6%) free page 대기가 생기고 있습니다.
+
+```
+dbiotop  db01  02:21:01  Δ1.0s  [M] mysql   ?:help q:quit
+CPU usr   0.2  sys   0.1  iowait  21.7  steal  0.0  idle  78.0  (16 cpu)  run 2 blocked 3
+MEM total 5.8G  avail 3.8G  cached 536.9M  dirty 444.0K  writeback 0   INSTANCE 196 IOPS 2.9MB/s IOPS 1% MB/s 0%
+SQL 8.4.13  redo 55.4K/s  data W 1.9M/s R 216.5K/s  dirty 95%  ckpt 0%  ins 1002/s  thr 6/5
+
+InnoDB  redo 55.4K/s (fsync 9/s)  data W 1.9M/s (135/s) R 216.5K/s (14/s)  fsync 9/s  flushed 0 pg/s  dblwr 0/s
+BufPool dirty 94.6% (7746 / 8192 pages)  wait_free 116/s  log_waits 0/s  disk reads 14/s  ckpt age 121.5K / 100.0M (0%)
+Rows    ins 1002/s  upd 0/s  del 0/s  read 1005/s   QPS 3  commit 0/s  threads 6 running / 5 connected
+Config  trx_commit=1 sync_binlog=1 log_bin=ON doublewrite=ON io_capacity=10000/20000 flush=O_DIRECT redo=100.0M bp=128.0M
+Paths   data=/var/lib/mysql→sdc  redo=/var/lib/mysql→sdc  binlog=/var/lib/mysql→sdc  undo=/var/lib/mysql→sdc  tmp=/tmp→?
+
+ ! sdc 쓰기 지연 33.7ms, 큐 7.5 — 장치가 요청을 못 따라가는 중
+ ! free page 대기 116/s — page cleaner가 dirty 페이지를 못 비움 (innodb_io_capacity_max, innodb_lru_scan_depth, 장치 한도 확인)
+ ! innodb_io_capacity_max(20000)가 data 볼륨 IOPS 한도(3000)보다 큼 — flush가 장치 한도에 부딪힘
+ i innodb_flush_log_at_trx_commit=1 — 커밋마다 redo fsync. 복구 중엔 2로 낮추면 fsync 감소 (OS 장애 시 최대 ~1초 유실)
+ i binlog 기록 중 + sync_binlog=1 — 복제가 필요 없으면 복구 세션에서 SET sql_log_bin=0, 아니면 sync_binlog 완화 고려
+ i doublewrite 활성 — 데이터 페이지가 두 번 기록됨 (dblwr 0B/s)
+
+      ID USER       DB         CMD       TIME STATE               READ/s WRITE/s  CPU% INFO
+      34 root       t          Query       18 executing           191.9K  275.9K     0 insert into a(p,q) select p,q from a limit~
+      35 root       t          Query       17 executing                0  367.8K     0 insert into a(p,q) select p,q from a limit~
+      36 root       t          Query       17 executing                0  367.8K     1 insert into a(p,q) select p,q from a limit~
+      37 root       t          Query       16 executing           495.8K  303.9K     1 insert into a(p,q) select p,q from a limit~
+```
+
+**mysqld 스레드 (`T`)**: `performance_schema` 이름과 연결 ID가 붙은 OS 스레드별 I/O.
+연결 스레드들이 `D` 상태(I/O 대기)로 묶여 있습니다.
+
+```
+dbiotop  db01  02:21:03  Δ1.0s  [T] mysqld threads   ?:help q:quit
+CPU usr   0.2  sys   0.2  iowait  22.6  steal  0.0  idle  76.9  (16 cpu)  run 3 blocked 3
+MEM total 5.8G  avail 3.8G  cached 537.0M  dirty 700.0K  writeback 0   INSTANCE 277 IOPS 4.2MB/s IOPS 1% MB/s 1%
+SQL 8.4.13  redo 84.2K/s  data W 2.5M/s R 734.8K/s  dirty 93%  ckpt 0%  ins 1069/s  thr 6/5
+ ! sdc 쓰기 지연 19.9ms, 큐 6.7 — 장치가 요청을 못 따라가는 중
+ ! free page 대기 150/s — page cleaner가 dirty 페이지를 못 비움 (innodb_io_capacity_max, innodb_lru_scan_depth, 장치 한도 확인)
+ ! innodb_io_capacity_max(20000)가 data 볼륨 IOPS 한도(3000)보다 큼 — flush가 장치 한도에 부딪힘
+
+    TID NAME                               OS_NAME         S   CPU% IODLY%  READ/s WRITE/s     CONN
+    209 page_flush_coordinator_thread      ib_pg_flush_co  D    1.0      -       0    1.4M
+    402 one_connection                     connection      D    0.0      -       0  671.6K       37
+    247 one_connection                     connection      D    0.0      -       0  639.6K       36
+    312 one_connection                     connection      D    1.0      -       0  639.6K       35
+    271 one_connection                     connection      D    0.0      -  367.8K  339.8K       34
+    214 log_writer_thread                  ib_log_writer   S    1.0      -       0  171.9K
+```
+
+`IODLY%`가 `-`인 것은 캡처 환경에서 `kernel.task_delayacct`가 꺼져 있었기 때문입니다.
+
 ## 설치
 
 [Releases](https://github.com/bylee5/dbiotop/releases)의 RPM으로 설치합니다 (Amazon Linux 2023, x86_64).
