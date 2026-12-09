@@ -1,0 +1,24 @@
+# Copy to ~/.dbiotop.conf (for sudo runs: /root/.dbiotop.conf),
+# or point DBIOTOP_CONFIG / --config at it. Command-line flags win.
+
+[dbiotop]
+interval = 1
+mode = O
+
+# IOPS / throughput limits that IOPS% and MB/s% are computed against.
+# Key: kernel name (nvme1n1), device-mapper name (vg-data) or EBS volume id.
+# mbps is MiB/s, the unit AWS quotes for EBS throughput.
+[limits]
+# gp3 data volume provisioned at 16000 IOPS / 1000 MiB/s
+vol-0123456789abcdef0 = iops:16000,mbps:1000
+# binlog volume
+nvme2n1 = iops:3000,mbps:125
+# instance-level EBS ceiling (EbsOptimizedInfo of the instance type)
+instance = iops:40000,mbps:1250
+
+# MySQL connection. ~/.my.cnf [client] is read first; this overrides it.
+# Prefer MYSQL_PWD or ~/.my.cnf for the password.
+[mysql]
+socket = /var/lib/mysql/mysql.sock
+user = dbiotop
+# enabled = false
